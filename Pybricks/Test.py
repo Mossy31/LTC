@@ -33,12 +33,17 @@ PinoIlMotorino.reset_angle(0)
 Coso_Tuff.settings(straight_speed=600)
 Coso_Tuff.settings(straight_acceleration=200)
 Coso_Tuff.settings(turn_rate=100)
-Coso_Tuff.settings(turn_acceleration=30)
+Coso_Tuff.settings(turn_acceleration=200)
 Coso_Tuff.use_gyro(True)
 while True:
     if Button.RIGHT in Tuff.buttons.pressed():
         List = Carica(Script)
         Script = Script + 1
+        # Il giroscopio si calibra solo da fermo: luce arancione = non toccare il robot
+        Tuff.light.on(Color.ORANGE)
+        while not Tuff.imu.ready():
+            wait(10)
+        Tuff.light.on(Color.GREEN)
         Coso_Tuff.reset(0, 0)
         for item in List:
             if 'A' in item[0]:

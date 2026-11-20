@@ -32,8 +32,14 @@ def Motore(Target, Gradi):
 Coso_Tuff.settings(straight_speed=600)
 Coso_Tuff.settings(straight_acceleration=200)
 Coso_Tuff.settings(turn_rate=100)
-Coso_Tuff.settings(turn_acceleration=30)
+Coso_Tuff.settings(turn_acceleration=200)
 Coso_Tuff.use_gyro(True)
+
+# Il giroscopio si calibra solo da fermo: luce arancione = non toccare il robot
+Tuff.light.on(Color.ORANGE)
+while not Tuff.imu.ready():
+    wait(10)
+Tuff.light.on(Color.GREEN)
 Coso_Tuff.reset(0, 0)
 
 for Riga in PERCORSO.split("\n"):
