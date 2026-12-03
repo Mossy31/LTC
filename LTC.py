@@ -774,6 +774,27 @@ def DescriviErrore(Errore):
     Testo = f"{type(Errore).__name__}: {Errore}".strip()
     return Testo if not Testo.endswith(":") else type(Errore).__name__
 
+class HubLTC(PybricksHubBLE if bleak is not None else object):
+    # Windows tiene in cache i servizi Bluetooth dell'hub: se l'hub prima aveva un altro firmware
+    # (app LEGO, altra versione di Pybricks) mancano caratteristiche -> BleakCharacteristicNotFoundError.
+    # Qui li si rilegge sempre dall'hub e, se manca ancora qualcosa, si scrive nel log cosa c'e'.
+    def __init__(self, Dispositivo):
+        super().__init__(Dispositivo)
+        if sys.platform == "win32":
+            self._client = bleak.BleakClient(Dispositivo, disconnected_callback=lambda _: self._handle_disconnect(),
+                                             winrt={"use_cached_services": False})
+
+    async def _client_connect(self):
+        try:
+            return await super()._client_connect()
+        except Exception:
+            try:
+                Servizi = [f"{S.uuid} ({S.description}): " + ", ".join(C.uuid for C in S.characteristics) for S in self._client.services]
+                Log.error("Collegamento fallito dopo la connessione. Servizi Bluetooth trovati sull'hub:\n  %s", "\n  ".join(Servizi) or "nessuno")
+            except Exception:
+                Log.error("Collegamento fallito e servizi non leggibili", exc_info=True)
+            raise
+
 def EHub(Dispositivo, Dati):
     return PYBRICKS_SERVICE_UUID in Dati.service_uuids and (NomeHub is None or Dispositivo.name == NomeHub)
 
@@ -878,7 +899,7 @@ async def GestisciHub():
                     continue
                 Nome = Dispositivo.name or Dispositivo.address
                 ImpostaStatoHub(f"Trovato {Nome}, mi collego...", "orange")
-                NuovoHub = PybricksHubBLE(Dispositivo)
+                NuovoHub = HubLTC(Dispositivo)
                 await asyncio.wait_for(NuovoHub.connect(), timeout=30)
                 Hub = NuovoHub
                 Ricerche = 0
@@ -906,6 +927,9 @@ async def GestisciHub():
             UltimoErroreHub = DescriviErrore(Errore)
             Log.exception("Errore nella gestione dell'hub")
             Testo = UltimoErroreHub
+            if "CharacteristicNotFound" in Testo:
+                Testo += (" -> l'hub non ha le funzioni Bluetooth che servono: aggiorna il firmware Pybricks"
+                          " (code.pybricks.com) e rimuovi l'hub da Impostazioni > Bluetooth di Windows")
             if "turned off" in Testo.lower() or "radio" in Testo.lower() or "adapter" in Testo.lower():
                 Testo = f"Bluetooth del PC spento o assente ({Testo})"
             ImpostaStatoHub(f"Errore: {Testo}", "red", logging.ERROR)
