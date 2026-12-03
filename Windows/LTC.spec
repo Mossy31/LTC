@@ -11,6 +11,9 @@ Dati = [
     (os.path.join(Radice, "Config.json"), "."),
     (os.path.join(Radice, "Pybricks", "Esegui.py"), "Pybricks"),
 ]
+# Versione.txt (numero della build per gli aggiornamenti) lo scrive GitHub Actions
+if os.path.exists(os.path.join(Radice, "Versione.txt")):
+    Dati.append((os.path.join(Radice, "Versione.txt"), "."))
 Binari = []
 # ImageTk lo carica di nascosto, PyInstaller non lo vede
 Nascosti = ["PIL._tkinter_finder"]

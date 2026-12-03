@@ -9,3 +9,7 @@ Backup/
 build/
 dist/
 __pycache__/
+LTC.log*
+Versione.txt
+LTC_aggiorna.bat
+*.nuovo.exe

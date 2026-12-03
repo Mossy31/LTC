@@ -24,6 +24,11 @@ import math
 import json
 import shutil
 import sys
+import logging
+import logging.handlers
+import importlib.metadata
+import platform
+import urllib.request
 
 # Nell'eseguibile (PyInstaller) immagini e programma dell'hub stanno nella cartella del pacchetto,
 # mentre Config.json, Punti.txt, Output.txt e Backup/ stanno accanto all'eseguibile
@@ -34,6 +39,87 @@ if getattr(sys, "frozen", False):
         shutil.copy(os.path.join(CartellaRisorse, "Config.json"), "Config.json")
 else:
     CartellaRisorse = "."
+
+#--------------------------------------#
+# Log: tutto quello che succede finisce in LTC.log accanto al programma (bottone Log).
+# Nell'exe di Windows (senza console) sys.stdout e sys.stderr sono None: chi ci scrive
+# (es. la barra di avanzamento di pybricksdev durante il caricamento sull'hub) andava in crash.
+
+IndirizzoLog = "LTC.log"
+Log = logging.getLogger("LTC")
+
+class ScriviNelLog:
+    # Sostituto di stdout/stderr: ogni riga diventa una riga del log
+    def __init__(self, Nome, Livello):
+        self.Logger = logging.getLogger(Nome)
+        self.Livello = Livello
+        self.Buffer = ""
+        self.Dentro = False
+    def write(self, Testo):
+        # Se il log stesso va in errore scrive su stderr: senza questo controllo sarebbe un ciclo infinito
+        if self.Dentro:
+            return len(Testo)
+        self.Dentro = True
+        try:
+            self.Buffer += Testo.replace("\r", "\n")
+            while "\n" in self.Buffer:
+                Riga, self.Buffer = self.Buffer.split("\n", 1)
+                if Riga.strip():
+                    self.Logger.log(self.Livello, Riga.rstrip())
+        finally:
+            self.Dentro = False
+        return len(Testo)
+    def flush(self):
+        pass
+    def isatty(self):
+        return False
+
+def ImpostaLog():
+    Formato = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s [%(threadName)s] %(message)s")
+    Radice = logging.getLogger()
+    Radice.setLevel(logging.DEBUG)
+    try:
+        Gestore = logging.handlers.RotatingFileHandler(IndirizzoLog, maxBytes=2_000_000, backupCount=2, encoding="utf-8")
+        Gestore.setFormatter(Formato)
+        Radice.addHandler(Gestore)
+    except OSError:
+        pass
+    if sys.stderr is not None:
+        Console = logging.StreamHandler(sys.stderr)
+        Console.setLevel(logging.INFO)
+        Console.setFormatter(Formato)
+        Radice.addHandler(Console)
+    # bleak in DEBUG scrive una riga per ogni pacchetto Bluetooth ricevuto
+    for Nome in ["bleak", "PIL", "asyncio"]:
+        logging.getLogger(Nome).setLevel(logging.INFO)
+    if sys.stdout is None:
+        sys.stdout = ScriviNelLog("stdout", logging.DEBUG)
+    if sys.stderr is None:
+        sys.stderr = ScriviNelLog("stderr", logging.WARNING)
+    sys.excepthook = lambda Tipo, Valore, Tb: Log.critical("Errore non gestito", exc_info=(Tipo, Valore, Tb))
+    threading.excepthook = lambda A: Log.critical(f"Errore non gestito nel thread {A.thread.name if A.thread else '?'}", exc_info=(A.exc_type, A.exc_value, A.exc_traceback))
+
+def VersionePacchetto(Nome):
+    try:
+        return importlib.metadata.version(Nome)
+    except Exception:
+        return "?"
+
+def LeggiVersione():
+    # Versione.txt lo scrive GitHub Actions: numero della build e commit
+    try:
+        with open(os.path.join(CartellaRisorse, "Versione.txt"), "r") as File:
+            Parti = File.read().split()
+        return int(Parti[0]), (Parti[1] if len(Parti) > 1 else "")
+    except (OSError, ValueError, IndexError):
+        return None, ""
+
+ImpostaLog()
+NumeroBuild, CommitBuild = LeggiVersione()
+Log.info("==================== LTC avviato ====================")
+Log.info("Versione: %s", f"build {NumeroBuild} (commit {CommitBuild[:7]})" if NumeroBuild else "sorgente, non compilato")
+Log.info("Sistema: %s | Python %s | exe: %s | cartella: %s", platform.platform(), sys.version.split()[0], getattr(sys, "frozen", False), os.getcwd())
+Log.info("Librerie: bleak %s, pybricksdev %s, tqdm %s, Pillow %s", *(VersionePacchetto(N) for N in ["bleak", "pybricksdev", "tqdm", "pillow"]))
 
 if sys.platform == "win32":
     # Senza questo Windows ingrandisce la finestra sfocandola
@@ -646,8 +732,10 @@ try:
     from pybricksdev.connections import ConnectionState
     from pybricksdev.connections.pybricks import PybricksHubBLE
     from pybricksdev.ble.pybricks import PYBRICKS_SERVICE_UUID
-except ImportError:
+    ErroreImport = ""
+except ImportError as Errore:
     bleak = None
+    ErroreImport = repr(Errore)
 
 Hub = None
 Batteria = None
@@ -668,8 +756,30 @@ ProgrammaBatteria = """from pybricks.hubs import PrimeHub
 print("BATTERIA", PrimeHub().battery.voltage())
 """
 
+# Stato dell'hub mostrato in basso a sinistra sulla mappa e scritto nel log
+StatoHub = "Avvio Bluetooth..."
+ColoreStatoHub = "gray"
+UltimoErroreHub = ""
+# ID dei produttori Bluetooth: 0x0397 = LEGO
+IdLego = 0x0397
+
+def ImpostaStatoHub(Testo, Colore="gray", Livello=logging.INFO):
+    global StatoHub, ColoreStatoHub
+    if Testo != StatoHub:
+        Log.log(Livello, "Hub: %s", Testo)
+    StatoHub = Testo
+    ColoreStatoHub = Colore
+
+def DescriviErrore(Errore):
+    Testo = f"{type(Errore).__name__}: {Errore}".strip()
+    return Testo if not Testo.endswith(":") else type(Errore).__name__
+
 def EHub(Dispositivo, Dati):
     return PYBRICKS_SERVICE_UUID in Dati.service_uuids and (NomeHub is None or Dispositivo.name == NomeHub)
+
+def ELego(Dispositivo, Dati):
+    Nome = (Dati.local_name or Dispositivo.name or "").lower()
+    return IdLego in Dati.manufacturer_data or "pybricks" in Nome or "hub" in Nome
 
 def ScollegaHubRimasti():
     # Un hub rimasto collegato (es. a Pybricks Code chiuso male) non si fa piu' trovare
@@ -684,74 +794,153 @@ def ScollegaHubRimasti():
                 continue
             Info = subprocess.run(["bluetoothctl", "info", Parti[1]], capture_output=True, text=True, timeout=5).stdout
             if PYBRICKS_SERVICE_UUID in Info.lower():
+                Log.info("Scollego %s rimasto collegato a BlueZ", Parti[1])
                 subprocess.run(["bluetoothctl", "disconnect", Parti[1]], capture_output=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
-        pass
+        Log.debug("bluetoothctl non disponibile", exc_info=True)
+
+def DiagnosiBluetoothWindows():
+    # Scrive nel log le radio Bluetooth e i dispositivi accoppiati visti da Windows
+    if sys.platform != "win32":
+        return
+    Comando = "Get-PnpDevice -Class Bluetooth | Sort-Object Status | Format-Table -AutoSize Status,FriendlyName,InstanceId | Out-String -Width 250"
+    try:
+        Risultato = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", Comando],
+                                   capture_output=True, text=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+        Log.info("Dispositivi Bluetooth di Windows:\n%s%s", Risultato.stdout.strip(), Risultato.stderr.strip())
+        if any(Parola in Risultato.stdout.lower() for Parola in ["pybricks", "lego", "hub"]):
+            Log.warning("Windows ha un hub tra i dispositivi accoppiati. LTC non ha bisogno dell'accoppiamento: "
+                        "se l'hub non viene trovato, rimuovilo da Impostazioni > Bluetooth e dispositivi.")
+    except (OSError, subprocess.TimeoutExpired):
+        Log.warning("Diagnosi Bluetooth di Windows non riuscita", exc_info=True)
 
 async def EseguiSulHub(Indirizzo):
     # Ritorna quello che il programma ha stampato sull'hub
     global Batteria
     async with BloccoHub:
+        Log.debug("Carico ed eseguo %s sull'hub", os.path.basename(Indirizzo))
+        Inizio = time.monotonic()
         await Hub.run(Indirizzo, wait=True, print_output=False)
         Uscita = [Riga.decode(errors="replace") for Riga in Hub.output]
+    Log.debug("Programma finito in %.1f s, uscita:\n%s", time.monotonic() - Inizio, "\n".join(Uscita[-30:]))
     for Riga in Uscita:
         Parti = Riga.split()
         if len(Parti) == 2 and Parti[0] == "BATTERIA":
             Batteria = int(Parti[1])
     return "\n".join(Uscita)
 
+async def CercaHub():
+    # Ricerca senza filtro: BlueZ 5.87 va in crash se e' filtrata per servizio (lo fa anche
+    # Pybricks Code). Si riconosce l'hub dai dati che riceve e si scrive nel log cosa si vede.
+    global UltimiVisti
+    Visti = await bleak.BleakScanner.discover(timeout=5, return_adv=True)
+    Hub_ = None
+    Descrizioni = []
+    for Dispositivo, Dati in Visti.values():
+        Nome = Dati.local_name or Dispositivo.name or "?"
+        if EHub(Dispositivo, Dati) and Hub_ is None:
+            Hub_ = Dispositivo
+        elif ELego(Dispositivo, Dati):
+            Log.warning("Visto %s [%s] che sembra un hub LEGO ma non annuncia il servizio Pybricks "
+                        "(firmware LEGO originale? nome diverso da NomeHub=%r?) servizi=%s", Nome, Dispositivo.address, NomeHub, Dati.service_uuids)
+        Descrizioni.append(f"{Nome} [{Dispositivo.address}] rssi={Dati.rssi}")
+    # La lista completa al massimo una volta al minuto, se no il log diventa enorme
+    if time.monotonic() - UltimiVisti > 60:
+        Log.debug("Ricerca Bluetooth: %d dispositivi visti: %s", len(Descrizioni), ", ".join(sorted(Descrizioni)) or "nessuno")
+        UltimiVisti = time.monotonic()
+    return Hub_, len(Descrizioni)
+
+UltimiVisti = -1000
+
 async def GestisciHub():
-    # BlueZ 5.87 va in crash se la ricerca Bluetooth e' filtrata per servizio (lo fa anche
-    # Pybricks Code): si cerca senza filtro e si riconosce l'hub dai dati che riceve
-    global Hub, Batteria, BloccoHub
+    global Hub, Batteria, BloccoHub, UltimoErroreHub
     BloccoHub = asyncio.Lock()
     with open(FileBatteria, "w") as File:
         File.write(ProgrammaBatteria)
+    DiagnosiBluetoothWindows()
     UltimaLettura = 0
+    Ricerche = 0
     while True:
         try:
             if Hub is None:
                 ScollegaHubRimasti()
-                Dispositivo = await bleak.BleakScanner.find_device_by_filter(EHub, timeout=5)
+                ImpostaStatoHub("Cerco l'hub..." if Ricerche == 0 else StatoHub, "gray" if Ricerche == 0 else ColoreStatoHub)
+                Dispositivo, Visti = await CercaHub()
+                Ricerche += 1
                 if Dispositivo is None:
+                    if Visti == 0:
+                        ImpostaStatoHub("Nessun dispositivo Bluetooth visto: Bluetooth del PC spento o senza permessi?", "red", logging.WARNING)
+                    else:
+                        ImpostaStatoHub("Hub non trovato: accendilo (il Bluetooth del PC funziona, vede altri dispositivi)", "orange")
+                    if Ricerche % 12 == 0:
+                        Log.info("Ancora nessun hub dopo %d ricerche. L'hub deve lampeggiare (non collegato), con firmware Pybricks, "
+                                 "non collegato a Pybricks Code e non accoppiato nelle impostazioni Bluetooth di Windows.", Ricerche)
                     continue
+                Nome = Dispositivo.name or Dispositivo.address
+                ImpostaStatoHub(f"Trovato {Nome}, mi collego...", "orange")
                 NuovoHub = PybricksHubBLE(Dispositivo)
-                await NuovoHub.connect()
+                await asyncio.wait_for(NuovoHub.connect(), timeout=30)
                 Hub = NuovoHub
+                Ricerche = 0
                 UltimaLettura = 0
+                UltimoErroreHub = ""
+                Log.info("Collegato a %s [%s]: firmware %s, tipo %s, programma max %s byte", Nome, Dispositivo.address,
+                         getattr(Hub, "fw_version", "?"), getattr(Hub, "hub_kind", "?"), getattr(Hub, "_max_user_program_size", "?"))
+                ImpostaStatoHub(f"Collegato a {Nome}", "green")
             if Hub.connection_state_observable.value != ConnectionState.CONNECTED:
+                Log.warning("L'hub si e' scollegato (stato %s)", Hub.connection_state_observable.value)
+                ImpostaStatoHub("Hub scollegato, lo cerco di nuovo...", "orange", logging.WARNING)
                 Hub = None
                 Batteria = None
                 continue
             if time.monotonic() - UltimaLettura > IntervalloBatteria and not BloccoHub.locked():
                 UltimaLettura = time.monotonic()
-                await EseguiSulHub(FileBatteria)
-        except Exception:
-            # bluetoothd riavviato, hub spento a meta' connessione...: si riprova
+                try:
+                    await EseguiSulHub(FileBatteria)
+                    ImpostaStatoHub(f"Collegato a {Nome}", "green")
+                except Exception as Errore:
+                    UltimoErroreHub = DescriviErrore(Errore)
+                    Log.exception("Lettura della batteria fallita (l'hub e' collegato ma non accetta il programma)")
+                    ImpostaStatoHub(f"Collegato, ma l'hub non esegue programmi: {UltimoErroreHub}", "red", logging.ERROR)
+        except Exception as Errore:
+            UltimoErroreHub = DescriviErrore(Errore)
+            Log.exception("Errore nella gestione dell'hub")
+            Testo = UltimoErroreHub
+            if "turned off" in Testo.lower() or "radio" in Testo.lower() or "adapter" in Testo.lower():
+                Testo = f"Bluetooth del PC spento o assente ({Testo})"
+            ImpostaStatoHub(f"Errore: {Testo}", "red", logging.ERROR)
             if Hub is not None and Hub.connection_state_observable.value != ConnectionState.CONNECTED:
                 Hub = None
                 Batteria = None
             await asyncio.sleep(3)
         await asyncio.sleep(1)
 
+def ErroreCiclo(Ciclo, Contesto):
+    Log.error("Errore asyncio: %s", Contesto.get("message"), exc_info=Contesto.get("exception"))
+
 def AvviaHub():
     global CicloHub, FileBatteria
     if bleak is None:
+        Log.error("bleak/pybricksdev non importabili: %s", ErroreImport)
+        ImpostaStatoHub(f"pybricksdev non installato: {ErroreImport}", "red", logging.ERROR)
         return
     FileBatteria = os.path.join(tempfile.gettempdir(), "LTC_Batteria.py")
     CicloHub = asyncio.new_event_loop()
-    threading.Thread(target=CicloHub.run_until_complete, args=(GestisciHub(),), daemon=True).start()
+    CicloHub.set_exception_handler(ErroreCiclo)
+    threading.Thread(target=CicloHub.run_until_complete, args=(GestisciHub(),), name="Hub", daemon=True).start()
 
 def ChiudiHub():
     # Senza disconnettere, BlueZ lascia l'hub collegato anche dopo la chiusura
+    Log.info("Chiusura di LTC")
     if Hub is not None:
         try:
             asyncio.run_coroutine_threadsafe(Hub.disconnect(), CicloHub).result(timeout=5)
         except Exception:
-            pass
+            Log.warning("Disconnessione dall'hub non riuscita", exc_info=True)
     Finestra.destroy()
 
 def AggiornaBatteria():
+    EtichettaHub.config(text=StatoHub, fg=ColoreStatoHub)
     if Hub is None or Batteria is None:
         EtichettaBatteria.place_forget()
     else:
@@ -767,10 +956,15 @@ def Run():
     if LavoroHub is not None:
         return
     if CicloHub is None:
-        tkinter.messagebox.showerror("Run", "pybricksdev non e' installato.\nInstallalo con: pip install pybricksdev")
+        tkinter.messagebox.showerror("Run", f"pybricksdev non e' installato.\nInstallalo con: pip install pybricksdev\n\n{ErroreImport}")
         return
     if Hub is None:
-        tkinter.messagebox.showerror("Run", "Hub non connesso.\n\nDeve essere acceso, con il firmware Pybricks, e non collegato a Pybricks Code o ad altri computer. LTC si collega da solo appena lo trova.")
+        Log.warning("Run premuto ma l'hub non e' collegato. Stato: %s | ultimo errore: %s", StatoHub, UltimoErroreHub or "nessuno")
+        tkinter.messagebox.showerror("Run", f"Hub non collegato.\n\nStato: {StatoHub}\n"
+                                     + (f"Ultimo errore: {UltimoErroreHub}\n" if UltimoErroreHub else "")
+                                     + "\nL'hub deve essere acceso, con il firmware Pybricks, non collegato a Pybricks Code "
+                                       "e NON accoppiato nelle impostazioni Bluetooth di Windows. LTC si collega da solo appena lo trova."
+                                       "\n\nDettagli: bottone Log.")
         return
     Esporta()
     with open(IndirizzoProgrammaHub, "r") as File:
@@ -779,6 +973,7 @@ def Run():
     FileProgramma = tempfile.NamedTemporaryFile("w", suffix=".py", delete=False)
     FileProgramma.write(Programma)
     FileProgramma.close()
+    Log.info("Run: invio il percorso all'hub (%d istruzioni)", len(Istruzioni().splitlines()))
     LavoroHub = asyncio.run_coroutine_threadsafe(EseguiSulHub(FileProgramma.name), CicloHub)
     BottoneRun.config(text="Run...", state=tkinter.DISABLED)
     Finestra.after(200, ControllaRun)
@@ -792,11 +987,19 @@ def ControllaRun():
     Lavoro = LavoroHub
     LavoroHub = None
     BottoneRun.config(text="Run", state=tkinter.NORMAL)
-    os.remove(FileProgramma.name)
+    try:
+        os.remove(FileProgramma.name)
+    except OSError:
+        pass
     if Lavoro.exception() is not None:
-        tkinter.messagebox.showerror("Run", f"Errore durante il caricamento sull'hub:\n\n{Lavoro.exception()!r}")
+        Errore = Lavoro.exception()
+        Log.error("Run: caricamento sull'hub fallito", exc_info=Errore)
+        tkinter.messagebox.showerror("Run", f"Errore durante il caricamento sull'hub:\n\n{DescriviErrore(Errore)}\n\nDettagli completi: bottone Log.")
     elif "Traceback" in Lavoro.result():
+        Log.error("Run: errore nel programma sull'hub:\n%s", Lavoro.result())
         tkinter.messagebox.showerror("Run", f"Errore nel programma sull'hub:\n\n{Lavoro.result()[-1500:]}")
+    else:
+        Log.info("Run: percorso completato")
 
 def Salva():
     with open(IndirizzoPunti, "w") as File:
@@ -956,10 +1159,204 @@ def ImpostaImmagine(Gradi):
         CacheCursore[Gradi] = ImageTk.PhotoImage(ImmagineCursoreScalato.rotate(Gradi, expand=True))
     Tela.itemconfig(CursoreScalatoTkinterMouse, image=CacheCursore[Gradi])
 
+#--------------------------------------#
+# Aggiornamenti automatici: ogni push sul branch Windows-Vibecoded crea su GitHub
+# una release "build-N" con dentro LTC.exe. All'avvio l'exe controlla se c'e' una build
+# piu' nuova, la scarica accanto a se' e un piccolo .bat la sostituisce e riavvia LTC.
+
+RepoGitHub = "Mossy31/LTC"
+Aggiornamento = None
+StatoDownload = None
+
+def ScaricaJson(Url):
+    Richiesta = urllib.request.Request(Url, headers={"Accept": "application/vnd.github+json", "User-Agent": "LTC-aggiornamenti"})
+    with urllib.request.urlopen(Richiesta, timeout=20) as Risposta:
+        return json.load(Risposta)
+
+def CercaAggiornamento():
+    global Aggiornamento
+    try:
+        Dati = ScaricaJson(f"https://api.github.com/repos/{RepoGitHub}/releases/latest")
+        Numero = int(Dati["tag_name"].rsplit("-", 1)[1])
+        Asset = next(A for A in Dati["assets"] if A["name"].lower() == "ltc.exe")
+        Log.info("Aggiornamenti: ultima build su GitHub %d, questa %s", Numero, NumeroBuild)
+        if Numero > NumeroBuild:
+            Aggiornamento = {"Numero": Numero, "Url": Asset["browser_download_url"], "Byte": Asset.get("size", 0),
+                             "Note": (Dati.get("body") or "").strip()[:800]}
+    except Exception:
+        Log.warning("Controllo aggiornamenti non riuscito (niente internet?)", exc_info=True)
+
+def ScaricaAggiornamento(Url, Destinazione, Totale):
+    global StatoDownload
+    try:
+        Richiesta = urllib.request.Request(Url, headers={"User-Agent": "LTC-aggiornamenti"})
+        Scaricati = 0
+        with urllib.request.urlopen(Richiesta, timeout=30) as Risposta, open(Destinazione, "wb") as File:
+            while Blocco := Risposta.read(256 * 1024):
+                File.write(Blocco)
+                Scaricati += len(Blocco)
+                StatoDownload = ("progresso", Scaricati, Totale)
+        if Totale and Scaricati != Totale:
+            raise OSError(f"scaricati {Scaricati} byte invece di {Totale}")
+        Log.info("Aggiornamento scaricato: %s (%d byte)", Destinazione, Scaricati)
+        StatoDownload = ("fatto",)
+    except Exception as Errore:
+        Log.exception("Download dell'aggiornamento fallito")
+        StatoDownload = ("errore", DescriviErrore(Errore))
+
+def ControllaAggiornamento(Thread):
+    if Thread.is_alive():
+        Finestra.after(1000, ControllaAggiornamento, Thread)
+        return
+    if Aggiornamento is None:
+        return
+    Domanda = f"E' disponibile la build {Aggiornamento['Numero']} di LTC (tu hai la {NumeroBuild})."
+    if Aggiornamento["Note"]:
+        Domanda += f"\n\nNovita':\n{Aggiornamento['Note']}"
+    if not tkinter.messagebox.askyesno("Aggiornamento", Domanda + "\n\nAggiornare adesso? LTC si riavvia da solo."):
+        Log.info("Aggiornamento rifiutato")
+        return
+    global FileNuovo
+    FileNuovo = os.path.splitext(sys.executable)[0] + ".nuovo.exe"
+    threading.Thread(target=ScaricaAggiornamento, args=(Aggiornamento["Url"], FileNuovo, Aggiornamento["Byte"]), name="Aggiornamento", daemon=True).start()
+    AttendiDownload()
+
+def AttendiDownload():
+    if StatoDownload is None or StatoDownload[0] == "progresso":
+        if StatoDownload is not None and StatoDownload[2]:
+            EtichettaAggiornamento.config(text=f"Scarico l'aggiornamento... {StatoDownload[1] * 100 // StatoDownload[2]}%")
+        else:
+            EtichettaAggiornamento.config(text="Scarico l'aggiornamento...")
+        EtichettaAggiornamento.place(relx=0.5, rely=0, y=10, anchor="n")
+        Finestra.after(300, AttendiDownload)
+        return
+    EtichettaAggiornamento.place_forget()
+    if StatoDownload[0] == "errore":
+        tkinter.messagebox.showerror("Aggiornamento", f"Download fallito:\n{StatoDownload[1]}\n\nRiprovo al prossimo avvio.")
+        return
+    InstallaAggiornamento()
+
+def InstallaAggiornamento():
+    # L'exe in uso non si puo' sovrascrivere: lo fa il .bat dopo che LTC si e' chiuso
+    Exe = sys.executable
+    Bat = os.path.join(os.path.dirname(Exe), "LTC_aggiorna.bat")
+    with open(Bat, "w", encoding="oem", errors="replace") as File:
+        File.write(f"""@echo off
+set n=0
+:riprova
+ping -n 2 127.0.0.1 >nul
+move /y "{FileNuovo}" "{Exe}" >nul 2>&1 && goto fatto
+set /a n+=1
+if %n% lss 30 goto riprova
+echo %date% %time% Aggiornamento non riuscito: impossibile sostituire "{Exe}" >> "{os.path.abspath(IndirizzoLog)}"
+exit /b 1
+:fatto
+start "" "{Exe}"
+(goto) 2>nul & del "%~f0"
+""")
+    Log.info("Avvio %s e chiudo LTC per l'aggiornamento", Bat)
+    # Senza PYINSTALLER_RESET_ENVIRONMENT il nuovo exe proverebbe a usare i file temporanei di questo
+    Ambiente = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+    subprocess.Popen(["cmd", "/c", Bat], env=Ambiente, cwd=os.path.dirname(Exe),
+                     creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)
+    ChiudiHub()
+
+def AvviaControlloAggiornamenti():
+    # Solo per l'exe compilato da GitHub Actions (ha il numero di build)
+    if not getattr(sys, "frozen", False) or sys.platform != "win32" or NumeroBuild is None:
+        Log.info("Aggiornamenti automatici disattivati (non e' l'exe di GitHub)")
+        return
+    for Vecchio in [os.path.splitext(sys.executable)[0] + ".nuovo.exe"]:
+        if os.path.exists(Vecchio):
+            try:
+                os.remove(Vecchio)
+            except OSError:
+                pass
+    Thread = threading.Thread(target=CercaAggiornamento, name="Aggiornamenti", daemon=True)
+    Thread.start()
+    Finestra.after(1000, ControllaAggiornamento, Thread)
+
+#--------------------------------------#
+# Finestra del log: per capire cosa non va senza aprire file
+
+def MostraLog():
+    try:
+        with open(IndirizzoLog, "r", encoding="utf-8", errors="replace") as File:
+            Righe = File.readlines()[-1500:]
+    except OSError as Errore:
+        Righe = [f"Impossibile leggere {IndirizzoLog}: {Errore}\n"]
+    Testo = "".join(Righe)
+    Riepilogo = (f"LTC {'build ' + str(NumeroBuild) if NumeroBuild else 'sorgente'} | {platform.platform()}\n"
+                 f"Stato hub: {StatoHub}\nUltimo errore hub: {UltimoErroreHub or 'nessuno'}\n"
+                 f"File di log: {os.path.abspath(IndirizzoLog)}\n" + "-" * 60 + "\n")
+    Dialogo = tkinter.Toplevel(Finestra)
+    Dialogo.title("Log di LTC")
+    Dialogo.geometry("1000x600")
+    Pulsanti = tkinter.Frame(Dialogo)
+    Pulsanti.pack(side=tkinter.TOP, fill=tkinter.X, padx=6, pady=6)
+    Area_ = tkinter.Frame(Dialogo)
+    Area_.pack(fill=tkinter.BOTH, expand=True, padx=6, pady=(0, 6))
+    Casella = tkinter.Text(Area_, wrap=tkinter.NONE, font=("TkFixedFont", 10))
+    Barra = tkinter.Scrollbar(Area_, command=Casella.yview)
+    Casella.config(yscrollcommand=Barra.set)
+    Barra.pack(side=tkinter.RIGHT, fill=tkinter.Y)
+    Casella.pack(fill=tkinter.BOTH, expand=True)
+    Casella.insert("1.0", Riepilogo + Testo)
+    for Parola, Colore in [("ERROR", "#ffc0c0"), ("CRITICAL", "#ff9090"), ("WARNING", "#fff0a0")]:
+        Casella.tag_config(Parola, background=Colore)
+        Inizio = "1.0"
+        while Inizio := Casella.search(f" {Parola} ", Inizio, tkinter.END):
+            Casella.tag_add(Parola, f"{Inizio} linestart", f"{Inizio} lineend")
+            Inizio = f"{Inizio} lineend"
+    Casella.see(tkinter.END)
+    Casella.config(state=tkinter.DISABLED)
+    def Copia():
+        Finestra.clipboard_clear()
+        Finestra.clipboard_append(Riepilogo + Testo)
+        BottoneCopia.config(text="Copiato!")
+    def ApriCartella():
+        Cartella = os.path.abspath(".")
+        if sys.platform == "win32":
+            os.startfile(Cartella)
+        else:
+            subprocess.Popen(["xdg-open", Cartella])
+    BottoneCopia = tkinter.Button(Pulsanti, text="Copia tutto", command=Copia)
+    BottoneCopia.pack(side=tkinter.LEFT)
+    tkinter.Button(Pulsanti, text="Apri cartella", command=ApriCartella).pack(side=tkinter.LEFT, padx=6)
+    tkinter.Button(Pulsanti, text="Aggiorna", command=lambda: (Dialogo.destroy(), MostraLog())).pack(side=tkinter.LEFT)
+
+#--------------------------------------#
+# LTC.exe --test: prova senza finestra che l'exe sappia compilare e caricare un programma
+# (la usa GitHub Actions; il risultato e' in LTC.log e nel codice di uscita)
+
+def Autotest():
+    from pybricksdev.compile import compile_file
+    from tqdm.auto import tqdm
+    from tqdm.contrib.logging import logging_redirect_tqdm
+    Log.info("Autotest: stdout=%r stderr=%r", type(sys.stdout).__name__, type(sys.stderr).__name__)
+    if bleak is None:
+        raise RuntimeError(f"bleak/pybricksdev non importabili: {ErroreImport}")
+    # Stessa barra di avanzamento usata da pybricksdev durante il caricamento sull'hub
+    with logging_redirect_tqdm(), tqdm(total=100, unit="B") as Barra:
+        Barra.update(100)
+    Mpy = asyncio.run(compile_file(os.path.dirname(IndirizzoProgrammaHub), os.path.basename(IndirizzoProgrammaHub), 6))
+    Log.info("Autotest: Esegui.py compilato, %d byte", len(Mpy))
+    Log.info("Autotest: versione %s", NumeroBuild)
+
+if "--test" in sys.argv:
+    try:
+        Autotest()
+        Log.info("Autotest OK")
+        sys.exit(0)
+    except Exception:
+        Log.exception("Autotest FALLITO")
+        sys.exit(1)
+
 Finestra = tkinter.Tk()
+Finestra.report_callback_exception = lambda Tipo, Valore, Tb: (Log.error("Errore nell'interfaccia", exc_info=(Tipo, Valore, Tb)), tkinter.messagebox.showerror("Errore", f"{Tipo.__name__}: {Valore}\n\nDettagli: bottone Log."))
 Finestra.title("Line-To-Code")
 
-for Colonna in range(9):
+for Colonna in range(10):
     Finestra.columnconfigure(Colonna, weight=1)
 
 Finestra.rowconfigure(1, weight=1)
@@ -991,16 +1388,22 @@ BottoneCenter.grid(row=0, column=6, sticky="nsew", padx=4, pady=(10, 6))
 BottoneRun = tkinter.Button(Finestra, text="Run", command=Run, padx=16, pady=8)
 BottoneRun.grid(row=0, column=7, sticky="nsew", padx=4, pady=(10, 6))
 BottoneExit = tkinter.Button(Finestra, text="Exit", command=ChiudiHub, padx=16, pady=8)
-BottoneExit.grid(row=0, column=8, sticky="nsew", padx=4, pady=(10, 6))
+BottoneLog = tkinter.Button(Finestra, text="Log", command=MostraLog, padx=16, pady=8)
+BottoneLog.grid(row=0, column=8, sticky="nsew", padx=4, pady=(10, 6))
+BottoneExit.grid(row=0, column=9, sticky="nsew", padx=4, pady=(10, 6))
 
 Area = tkinter.Frame(Finestra)
-Area.grid(row=1, column=0, columnspan=9, sticky="nsew", padx=10, pady=(4, 10))
+Area.grid(row=1, column=0, columnspan=10, sticky="nsew", padx=10, pady=(4, 10))
 Tela = tkinter.Canvas(Area, width=LarghezzaImmagine_px // 2, height=AltezzaImmagine_px // 2, highlightthickness=0)
 Tela.place(relx=0.5, rely=0.5, anchor=tkinter.CENTER)
 EtichettaBatteria = tkinter.Label(Area, font=("TkDefaultFont", 11, "bold"))
+EtichettaHub = tkinter.Label(Area, font=("TkDefaultFont", 10, "bold"), anchor="w", justify=tkinter.LEFT)
+EtichettaHub.place(relx=0, rely=1, x=10, y=-10, anchor="sw")
+EtichettaHub.bind("<Button-1>", lambda event: MostraLog())
+EtichettaAggiornamento = tkinter.Label(Area, font=("TkDefaultFont", 11, "bold"), fg="blue")
 
 PannelloEditor = tkinter.Frame(Finestra)
-PannelloEditor.grid(row=0, column=9, rowspan=2, sticky="nsew", padx=(6, 10), pady=10)
+PannelloEditor.grid(row=0, column=10, rowspan=2, sticky="nsew", padx=(6, 10), pady=10)
 PannelloEditor.rowconfigure(0, weight=1)
 Editor = tkinter.Text(PannelloEditor, width=22, font=("TkFixedFont", 12), undo=False, wrap=tkinter.NONE, padx=8, pady=6)
 Editor.grid(row=0, column=0, sticky="nsew")
@@ -1036,4 +1439,5 @@ ApplicaDimensioni(LarghezzaImmagine_px, AltezzaImmagine_px)
 Finestra.protocol("WM_DELETE_WINDOW", ChiudiHub)
 AvviaHub()
 AggiornaBatteria()
+AvviaControlloAggiornamenti()
 Finestra.mainloop()

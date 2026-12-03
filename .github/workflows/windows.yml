@@ -1,10 +1,14 @@
-# Crea LTC.exe per Windows: scaricalo da Actions -> l'ultima esecuzione -> Artifacts -> LTC-Windows
+# Crea LTC.exe per Windows e lo pubblica come release "build-N" su GitHub.
+# L'exe all'avvio controlla le release e si aggiorna da solo.
 name: Eseguibile Windows
 
 on:
   push:
     branches: [Windows-Vibecoded]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   windows:
@@ -18,9 +22,23 @@ jobs:
         run: python -m pip install -r requirements.txt pyinstaller
       - name: Prova Bluetooth e compilatore dell'hub
         run: python -c "import bleak, pybricksdev.connections.pybricks; from pybricksdev.compile import compile_file; import asyncio; print(len(asyncio.run(compile_file('Pybricks', 'Esegui.py', 6))), 'byte')"
+      - name: Numero di versione
+        run: Set-Content -Encoding ascii Versione.txt "${{ github.run_number }} ${{ github.sha }}"
       - name: PyInstaller
         run: python -m PyInstaller --noconfirm Windows/LTC.spec
+      - name: Autotest dell'exe (senza console, come sul PC)
+        run: |
+          $p = Start-Process dist\LTC.exe -ArgumentList "--test" -Wait -PassThru
+          Get-Content dist\LTC.log
+          if ($p.ExitCode -ne 0) { throw "Autotest fallito: codice $($p.ExitCode)" }
       - uses: actions/upload-artifact@v4
         with:
           name: LTC-Windows
           path: dist/LTC.exe
+      - name: Release per gli aggiornamenti automatici
+        if: github.ref == 'refs/heads/Windows-Vibecoded'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git log -1 --pretty=%B | Set-Content -Encoding utf8 Note.txt
+          gh release create "build-${{ github.run_number }}" dist/LTC.exe --target "${{ github.sha }}" --title "LTC build ${{ github.run_number }}" --notes-file Note.txt --latest
